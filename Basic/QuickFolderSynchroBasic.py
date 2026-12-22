@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """QuickFolderSynchro.py
-This script synchronizes two folders, the source and the destination, making the destination folder identical to the source folder.
-It copies files from the source to the destination if they do not exist in the destination or if they exist but have a different size or modification date.
-It also deletes files from the destination if they do not exist in the source.
-Uses native recursion for efficiency and cross-platform compatibility (Windows and Linux).
+Synchronizes two folders (source and destination) making the destination identical to the source.
+Uses native recursion for high performance and cross-platform compatibility (Windows/Linux),
+delegating log writing to the C++ LogFileWriter module.
 """
 
 import sys
 import os
 import shutil
 import signal
+import logging
 from pathlib import Path
 
 import LogFileWriter
 
-# Global instances and flags
-logger = None
-logger_error = None
+# Global flag to handle graceful shutdown on signals (Ctrl+C / SIGTERM)
 stop_requested = False
 
 
@@ -34,347 +32,281 @@ class AppError(Exception):
         return f"AppError: {self.message}"
 
 
-def AppError_handler(error):
-    """AppError handler. Logs the error and exits the app."""
-    general_exception_handler(error)
+class CppLogFileHandler(logging.Handler):
+    """Custom logging handler bridging Python's logging module to the C++ LogFileWriter class."""
 
-    if isinstance(error.errno, int):
-        sys.exit(error.errno)
-    else:
-        sys.exit(-1)
+    def __init__(self, filepath, overwrite=True):
+        super().__init__()
+        self.writer = LogFileWriter.Writer(filepath, overwrite)
+
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            self.writer.write_line(msg)
+        except Exception:
+            self.handleError(record)
+
+    def close(self):
+        try:
+            if hasattr(self.writer, "close"):
+                self.writer.close()
+            self.writer = None
+        finally:
+            super().close()
 
 
-def general_exception_handler(error):
-    """Logs exceptions safely to screen and logger_error without exiting the app."""
+def setup_logging():
+    """Configures standard and error log files using the C++ LogFileWriter backend."""
+    base_name, _ = os.path.splitext(Path(sys.argv[0]))
+    log_file = f"{base_name}.log"
+    error_log_file = f"{base_name}Error.log"
+
+    logger = logging.getLogger("QuickFolderSynchro")
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+    # Main info log (overwrites on each run)
+    info_handler = CppLogFileHandler(log_file, overwrite=True)
+    info_handler.setLevel(logging.INFO)
+    info_handler.setFormatter(formatter)
+
+    # Error log (overwrites on each run)
+    error_handler = CppLogFileHandler(error_log_file, overwrite=True)
+    error_handler.setLevel(logging.ERROR)
+    error_handler.setFormatter(formatter)
+
+    logger.addHandler(info_handler)
+    logger.addHandler(error_handler)
+    return logger
+
+
+def handle_exception(error, logger, exit_app=False):
+    """Logs exceptions safely without crashing on missing errno attributes."""
     err_code = getattr(error, "errno", None)
+    code_msg = f" Error Code: {err_code}" if isinstance(err_code, int) else " (No numeric error code)"
+    full_msg = f"Error detected: {error} |{code_msg}"
 
-    print("Error detected : ", error, end="")
-    if isinstance(err_code, int):
-        print(" Error Code :", str(err_code))
-    else:
-        print("\nNo numeric error code was found in the exception, exited with -1")
+    print(full_msg, file=sys.stderr)
+    if logger:
+        logger.error(full_msg)
 
-    try:
-        if logger_error is not None:
-            logger_error.write_line(f"Error detected : {str(error)}")
-            if isinstance(err_code, int):
-                logger_error.write_line(f" Error Code : {str(err_code)}")
-            else:
-                logger_error.write_line("No numeric error code was found in the exception, exited with -1")
-    except Exception as log_err:
-        log_err_code = getattr(log_err, "errno", None)
-        print("Error detected while writing error log : ", log_err, end="")
-        if isinstance(log_err_code, int):
-            print(" Error Code :", str(log_err_code))
-        else:
-            print("\nNo numeric error code was found in the exception, exited with -1")
+    if exit_app:
+        sys.exit(err_code if isinstance(err_code, int) else -1)
 
 
-def signal_handler(sig, frame, sourceDirectory):
-    """Handles SIGINT and SIGTERM gracefully, letting the current file finish before exiting."""
+def signal_handler(sig, frame):
+    """Sets the stop flag to finish the current file operation safely before exiting."""
     global stop_requested
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-
     sig_name = signal.Signals(sig).name
-    msg = f"Source Directory : {sourceDirectory} --> Signal {sig_name} ({sig}) received : Finishing current operation, saving logs and exiting..."
-    print(f"\n{msg}")
-
-    try:
-        if logger is not None:
-            logger.write_line(msg)
-        if logger_error is not None:
-            logger_error.write_line(msg)
-    except Exception as error:
-        general_exception_handler(error)
-
+    print(f"\nSignal {sig_name} ({sig}) received. Finishing current operation and saving logs...")
     stop_requested = True
-def sync_folder(sourceDirectory, targetDirectory, global_stats, is_root=True):
-    """Recursively synchronizes sourceDirectory into targetDirectory."""
+
+
+def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
+    """Recursively synchronizes source_dir into target_dir."""
     if stop_requested:
         return
 
-    # Update signal handler context so logs report the active directory if interrupted
-    signal.signal(signal.SIGTERM, lambda s, f: signal_handler(s, f, sourceDirectory))
-    signal.signal(signal.SIGINT, lambda s, f: signal_handler(s, f, sourceDirectory))
+    if logger:
+        logger.info(f"SYNCING: '{source_dir}' -> '{target_dir}'")
 
-    # Local statistics for the current directory
-    foundFilesAndDir = 0
-    foundFiles = 0
-    foundDirectories = 0
-    copiedFoundFiles = 0
-    notCopiedFoundFiles = 0
-    copiedNotFoundFiles = 0
-
-    targetFoundFilesAndDir = 0
-    targetFoundFiles = 0
-    targetFoundDirectories = 0
-    targetFoundFilesNotInSource = 0
-    targetFoundDirNotInSource = 0
-    targetDeletedFilesAndDir = 0
-
-    if logger is not None:
-        logger.write_line("SOURCE Directory : " + sourceDirectory)
-        logger.write_line("TARGET Directory : " + targetDirectory)
-
-    # Check if destination directory exists
-    if not os.path.exists(targetDirectory):
+    if not os.path.exists(target_dir):
         if not is_root:
-            print(f"The destination directory {targetDirectory} does not exist, it is created")
-            if logger is not None:
-                logger.write_line(f"The destination directory {targetDirectory} does not exist, it is created")
-            os.mkdir(targetDirectory)
+            print(f"Creating directory: {target_dir}")
+            if logger:
+                logger.info(f"Target directory '{target_dir}' does not exist, created.")
+            os.makedirs(target_dir, exist_ok=True)
         else:
-            raise AppError(f"The destination directory {targetDirectory} does not exist", 4)
+            raise AppError(f"The destination directory '{target_dir}' does not exist.", 4)
 
-    if logger is not None:
-        logger.write_line(f"SEARCHING FOR FILES IN {sourceDirectory} :")
-
-    subdirs_to_sync = []
+    subdirs_to_process = []
+    valid_target_names = set()
     table = str.maketrans("[]", "--")
 
-    # 1. Traverse SOURCE directory
     try:
-        source_items = sorted(os.listdir(sourceDirectory))
-    except Exception as error:
-        general_exception_handler(error)
+        source_items = sorted(os.listdir(source_dir))
+    except Exception as e:
+        handle_exception(e, logger, exit_app=False)
         return
 
-    if len(source_items) == 0:
-        if logger is not None:
-            logger.write_line(f"There are no files in {sourceDirectory} : ")
-    else:
-        for fileItem in source_items:
-            if stop_requested:
-                return
-
-            try:
-                foundFilesAndDir += 1
-                sourceName = fileItem
-                sourcePath = os.path.join(sourceDirectory, sourceName)
-                sourceFileSize = os.path.getsize(sourcePath)
-                sourceFileModificationTime = os.path.getmtime(sourcePath)
-
-                # Rename files/directories with square brackets in source
-                sourceNameModified = sourceName.translate(table)
-                if sourceName != sourceNameModified:
-                    print(f"File {sourceName} contains square brackets, it is renamed to {sourceNameModified}")
-                    if logger is not None:
-                        logger.write_line(f"File {sourceName} contains square brackets, it is renamed to {sourceNameModified}")
-                    os.rename(sourcePath, os.path.join(sourceDirectory, sourceNameModified))
-                    sourceName = sourceNameModified
-                    sourcePath = os.path.join(sourceDirectory, sourceName)
-
-                targetPath = os.path.join(targetDirectory, sourceName)
-
-                if not os.path.isdir(sourcePath):
-                    foundFiles += 1
-
-                    if os.path.exists(targetPath):
-                        targetFileSize = os.path.getsize(targetPath)
-                        targetFileModificationTime = os.path.getmtime(targetPath)
-
-                        # Compare size and modification time (with tiny float tolerance for cross-FS)
-                        if sourceFileSize == targetFileSize and abs(sourceFileModificationTime - targetFileModificationTime) < 1e-4:
-                            if logger is not None:
-                                logger.write_line(f"{sourceDirectory.upper()} : File {sourcePath} already exists in the destination directory with the same size and modification time, it is not copied")
-                            notCopiedFoundFiles += 1
-                        else:
-                            print(f"{sourceDirectory.upper()} : File {sourcePath} already exists in the destination directory but with different size or modification time, it is copied")
-                            if logger is not None:
-                                logger.write_line(f"{sourceDirectory.upper()} : File {sourcePath} already exists in the destination directory but with different size or modification time, it is copied")
-                            shutil.copy2(sourcePath, targetPath)
-                            copiedFoundFiles += 1
-                    else:
-                        print(f"{sourceDirectory.upper()} : File {sourcePath} does not exist in the destination directory, it is copied")
-                        if logger is not None:
-                            logger.write_line(f"{sourceDirectory.upper()} : File {sourcePath} does not exist in the destination directory, it is copied")
-                        shutil.copy2(sourcePath, targetPath)
-                        copiedNotFoundFiles += 1
-                else:
-                    foundDirectories += 1
-                    subdirs_to_sync.append((sourcePath, targetPath))
-
-            except AppError as error:
-                AppError_handler(error)
-            except Exception as error:
-                general_exception_handler(error)
-
-    # Log statistics for SOURCE directory
-    if logger is not None:
-        logger.write_line(f"\nSTATISTICS FOR {sourceDirectory} : ")
-        logger.write_line(f"Number of total items found in source directory: {foundFilesAndDir}")
-        logger.write_line(f"Number of files found in source directory: {foundFiles}")
-        logger.write_line(f"Number of directories found in source directory: {foundDirectories}")
-        logger.write_line(f"Number of source files found in target directory: {copiedFoundFiles + notCopiedFoundFiles}")
-        logger.write_line(f"Number of source files copied to target directory: {copiedFoundFiles + copiedNotFoundFiles}")
-        logger.write_line(f"Number of source files found in target not copied to target directory: {notCopiedFoundFiles}")
-        logger.write_line(f"SEARCHING FOR FILES IN {targetDirectory} : ")
-    # 2. Traverse TARGET directory to delete items not present in SOURCE
-    try:
-        target_items = sorted(os.listdir(targetDirectory))
-    except Exception as error:
-        general_exception_handler(error)
-        return
-
-    if len(target_items) == 0:
-        if logger is not None:
-            logger.write_line(f"There are no files in {targetDirectory} : ")
-    else:
-        for fileItem in target_items:
-            if stop_requested:
-                return
-
-            try:
-                if logger is not None:
-                    logger.write_line(f"Processing {targetDirectory.upper()} : {fileItem}")
-
-                targetFoundFilesAndDir += 1
-                targetName = fileItem
-                targetPath = os.path.join(targetDirectory, targetName)
-
-                if not os.path.isdir(targetPath):
-                    targetFoundFiles += 1
-                else:
-                    targetFoundDirectories += 1
-
-                sourcePath = os.path.join(sourceDirectory, targetName)
-
-                if not os.path.exists(sourcePath):
-                    targetDeletedFilesAndDir += 1
-
-                    if not os.path.isdir(targetPath):
-                        targetFoundFilesNotInSource += 1
-                        print(f"{targetDirectory.upper()} : File {targetPath} exists in the destination directory but does not exist in the source directory, it is deleted")
-                        if logger is not None:
-                            logger.write_line(f"{targetDirectory.upper()} : File {targetPath} exists in the destination directory but does not exist in the source directory, it is deleted")
-                        os.remove(targetPath)
-                    else:
-                        targetFoundDirNotInSource += 1
-                        print(f"Directory {targetPath} exists in the destination directory but does not exist in the source directory, it is deleted")
-                        if logger is not None:
-                            logger.write_line(f"{targetDirectory.upper()} : Directory {targetPath} exists in the destination directory but does not exist in the source directory, it is deleted")
-                        shutil.rmtree(targetPath)
-
-            except AppError as error:
-                AppError_handler(error)
-            except Exception as error:
-                general_exception_handler(error)
-
-    # Log statistics for TARGET directory
-    if logger is not None:
-        logger.write_line(f"\nSTATISTICS FOR {targetDirectory} : ")
-        logger.write_line(f"Total files and directories in target directory: {targetFoundFilesAndDir}")
-        logger.write_line(f"Files found in target directory: {targetFoundFiles}")
-        logger.write_line(f"Directories found in target directory: {targetFoundDirectories}")
-        logger.write_line(f"Files found in target directory but not in source directory then deleted : {targetFoundFilesNotInSource}")
-        logger.write_line(f"Directories found in target directory but not in source directory then deleted : {targetFoundDirNotInSource}")
-        logger.write_line(f"Files and directories deleted from target directory: {targetDeletedFilesAndDir}")
-
-    # Accumulate into global statistics
-    global_stats["foundFilesAndDir"] += foundFilesAndDir
-    global_stats["foundFiles"] += foundFiles
-    global_stats["foundDirectories"] += foundDirectories
-    global_stats["copiedFoundFiles"] += copiedFoundFiles
-    global_stats["notCopiedFoundFiles"] += notCopiedFoundFiles
-    global_stats["copiedNotFoundFiles"] += copiedNotFoundFiles
-    global_stats["targetFoundFilesAndDir"] += targetFoundFilesAndDir
-    global_stats["targetFoundFiles"] += targetFoundFiles
-    global_stats["targetFoundDirectories"] += targetFoundDirectories
-    global_stats["targetFoundFilesNotInSource"] += targetFoundFilesNotInSource
-    global_stats["targetFoundDirNotInSource"] += targetFoundDirNotInSource
-    global_stats["targetDeletedFilesAndDir"] += targetDeletedFilesAndDir
-
-    # 3. Process subdirectories recursively
-    for src_sub, dst_sub in subdirs_to_sync:
+    for item in source_items:
         if stop_requested:
             return
+
         try:
-            if logger is not None:
-                logger.write_line(f"\nThe directory {src_sub} is going to be processed")
-            sync_folder(src_sub, dst_sub, global_stats, is_root=False)
-        except AppError as error:
-            AppError_handler(error)
-        except Exception as error:
-            general_exception_handler(error)
+            stats["src_total_items"] += 1
+            src_path = os.path.join(source_dir, item)
+
+            # Sanitize square brackets for the target name safely without altering source
+            target_name = item.translate(table)
+            if item != target_name:
+                msg = f"Item '{item}' contains square brackets, mapped to '{target_name}' in target."
+                print(msg)
+                if logger:
+                    logger.info(msg)
+
+            valid_target_names.add(target_name)
+            dst_path = os.path.join(target_dir, target_name)
+
+            if os.path.isdir(src_path):
+                stats["src_dirs"] += 1
+                subdirs_to_process.append((src_path, dst_path))
+            else:
+                stats["src_files"] += 1
+                src_size = os.path.getsize(src_path)
+                src_mtime = os.path.getmtime(src_path)
+
+                if os.path.exists(dst_path):
+                    dst_size = os.path.getsize(dst_path)
+                    dst_mtime = os.path.getmtime(dst_path)
+
+                    if src_size == dst_size and abs(src_mtime - dst_mtime) < 1e-4:
+                        if logger:
+                            logger.info(f"SKIPPED (identical): {src_path}")
+                        stats["not_copied_existing"] += 1
+                    else:
+                        print(f"UPDATING: {src_path}")
+                        if logger:
+                            logger.info(f"COPIED (updated): {src_path} -> {dst_path}")
+                        shutil.copy2(src_path, dst_path)
+                        stats["copied_existing"] += 1
+                else:
+                    print(f"COPYING NEW: {src_path}")
+                    if logger:
+                        logger.info(f"COPIED (new): {src_path} -> {dst_path}")
+                    shutil.copy2(src_path, dst_path)
+                    stats["copied_new"] += 1
+
+        except AppError as e:
+            handle_exception(e, logger, exit_app=True)
+        except Exception as e:
+            handle_exception(e, logger, exit_app=False)
+    # 2. Traverse TARGET to remove files/directories that no longer exist in SOURCE
+    try:
+        target_items = sorted(os.listdir(target_dir))
+    except Exception as e:
+        handle_exception(e, logger, exit_app=False)
+        return
+
+    for item in target_items:
+        if stop_requested:
+            return
+
+        try:
+            stats["dst_total_items"] += 1
+            dst_path = os.path.join(target_dir, item)
+            is_dir = os.path.isdir(dst_path)
+
+            if is_dir:
+                stats["dst_dirs"] += 1
+            else:
+                stats["dst_files"] += 1
+
+            if item not in valid_target_names:
+                stats["dst_deleted_total"] += 1
+                if is_dir:
+                    stats["dst_deleted_dirs"] += 1
+                    print(f"DELETING ORPHAN DIR: {dst_path}")
+                    if logger:
+                        logger.info(f"DELETED DIRECTORY: {dst_path}")
+                    shutil.rmtree(dst_path)
+                else:
+                    stats["dst_deleted_files"] += 1
+                    print(f"DELETING ORPHAN FILE: {dst_path}")
+                    if logger:
+                        logger.info(f"DELETED FILE: {dst_path}")
+                    os.remove(dst_path)
+
+        except AppError as e:
+            handle_exception(e, logger, exit_app=True)
+        except Exception as e:
+            handle_exception(e, logger, exit_app=False)
+
+    # 3. Recursively process subdirectories
+    for src_sub, dst_sub in subdirs_to_process:
+        if stop_requested:
+            return
+        sync_directories(src_sub, dst_sub, stats, logger, is_root=False)
 
 
 def main():
-    global logger, logger_error
+    logger = None
+    try:
+        logger = setup_logging()
+    except Exception as e:
+        print(f"Warning: Could not initialize log files ({e}). Continuing without file logging...")
+
+    # Register graceful signal handlers
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
 
     try:
-        base_name, _ = os.path.splitext(Path(sys.argv[0]))
-        LOGFILE = f"{base_name}.log"
-        LOGERRORFILE = f"{base_name}Error.log"
-
-        # Instantiate custom LogFileWriter once for the entire execution
-        try:
-            logger = LogFileWriter.Writer(LOGFILE, True)
-            logger_error = LogFileWriter.Writer(LOGERRORFILE, True)
-        except Exception as error:
-            general_exception_handler(AppError(f"Continuing without creating or resetting log files : {error}"))
-
         if len(sys.argv) != 3:
-            raise AppError("Wrong arguments", 1)
+            raise AppError("Wrong arguments. Usage: QuickFolderSynchro.py <source_dir> <target_dir>", 1)
 
-        sourceDirectory = sys.argv[1]
-        targetDirectory = sys.argv[2]
+        source_dir = sys.argv[1]
+        target_dir = sys.argv[2]
 
-        # Register signal handlers
-        signal.signal(signal.SIGTERM, lambda s, f: signal_handler(s, f, sourceDirectory))
-        signal.signal(signal.SIGINT, lambda s, f: signal_handler(s, f, sourceDirectory))
+        if logger:
+            logger.info(f"SOURCE Directory: {source_dir}")
+            logger.info(f"TARGET Directory: {target_dir}")
 
         # User confirmation
-        resp = input(f"Confirm that {targetDirectory} is correct? Answer Yes to continue, No to cancel : ")
+        resp = input(f"Confirm that '{target_dir}' is correct? Answer Yes to continue, No to cancel: ").strip()
         while resp != "Yes":
             if resp == "No":
-                raise AppError("Aborted by the user does not confirm that the destination directory is correct.", 2)
-            resp = input(f"Confirm that {targetDirectory} is correct? Answer Yes to continue, No to cancel : ")
+                raise AppError("Aborted by user: destination directory not confirmed.", 2)
+            resp = input(f"Confirm that '{target_dir}' is correct? Answer Yes to continue, No to cancel: ").strip()
 
-        if not os.path.exists(sourceDirectory):
-            raise AppError(f"The source directory {sourceDirectory} does not exist", 3)
+        if not os.path.exists(source_dir):
+            raise AppError(f"The source directory '{source_dir}' does not exist.", 3)
 
-        if not os.path.exists(targetDirectory):
-            raise AppError(f"The destination directory {targetDirectory} does not exist", 4)
+        if not os.path.exists(target_dir):
+            raise AppError(f"The destination directory '{target_dir}' does not exist.", 4)
 
-        global_stats = {
-            "foundFilesAndDir": 0,
-            "foundFiles": 0,
-            "foundDirectories": 0,
-            "copiedFoundFiles": 0,
-            "notCopiedFoundFiles": 0,
-            "copiedNotFoundFiles": 0,
-            "targetFoundFilesAndDir": 0,
-            "targetFoundFiles": 0,
-            "targetFoundDirectories": 0,
-            "targetFoundFilesNotInSource": 0,
-            "targetFoundDirNotInSource": 0,
-            "targetDeletedFilesAndDir": 0,
+        stats = {
+            "src_total_items": 0,
+            "src_files": 0,
+            "src_dirs": 0,
+            "copied_existing": 0,
+            "not_copied_existing": 0,
+            "copied_new": 0,
+            "dst_total_items": 0,
+            "dst_files": 0,
+            "dst_dirs": 0,
+            "dst_deleted_files": 0,
+            "dst_deleted_dirs": 0,
+            "dst_deleted_total": 0,
         }
 
-        sync_folder(sourceDirectory, targetDirectory, global_stats, is_root=True)
+        sync_directories(source_dir, target_dir, stats, logger, is_root=True)
 
-        # Write Global Summary at the end of execution
-        if logger is not None:
-            logger.write_line("\n==========================================")
-            logger.write_line("GLOBAL SYNCHRONIZATION SUMMARY")
-            logger.write_line("==========================================")
-            logger.write_line(f"Total items in source: {global_stats['foundFilesAndDir']} (Files: {global_stats['foundFiles']}, Dirs: {global_stats['foundDirectories']})")
-            logger.write_line(f"Total files copied (new): {global_stats['copiedNotFoundFiles']}")
-            logger.write_line(f"Total files updated (overwritten): {global_stats['copiedFoundFiles']}")
-            logger.write_line(f"Total files skipped (unchanged): {global_stats['notCopiedFoundFiles']}")
-            logger.write_line(f"Total items in target: {global_stats['targetFoundFilesAndDir']} (Files: {global_stats['targetFoundFiles']}, Dirs: {global_stats['targetFoundDirectories']})")
-            logger.write_line(f"Total deleted from target: {global_stats['targetDeletedFilesAndDir']} (Files: {global_stats['targetFoundFilesNotInSource']}, Dirs: {global_stats['targetFoundDirNotInSource']})")
+        # Summary report
+        summary = (
+            f"\n--- SYNCHRONIZATION SUMMARY ---\n"
+            f"Source items scanned: {stats['src_total_items']} ({stats['src_files']} files, {stats['src_dirs']} dirs)\n"
+            f"Files copied (new): {stats['copied_new']}\n"
+            f"Files updated (overwritten): {stats['copied_existing']}\n"
+            f"Files skipped (unchanged): {stats['not_copied_existing']}\n"
+            f"Target items scanned: {stats['dst_total_items']} ({stats['dst_files']} files, {stats['dst_dirs']} dirs)\n"
+            f"Orphan items deleted from target: {stats['dst_deleted_total']} "
+            f"({stats['dst_deleted_files']} files, {stats['dst_deleted_dirs']} dirs)\n"
+        )
+        print(summary)
+        if logger:
+            logger.info(summary)
 
         if stop_requested:
+            print("Process interrupted by signal. Exiting safely.")
             sys.exit(130)
 
-    except AppError as error:
-        AppError_handler(error)
-    except Exception as error:
-        general_exception_handler(error)
-        sys.exit(-1)
+    except AppError as e:
+        handle_exception(e, logger, exit_app=True)
+    except Exception as e:
+        handle_exception(e, logger, exit_app=True)
+    finally:
+        logging.shutdown()
 
 
 if __name__ == "__main__":
     main()
-
