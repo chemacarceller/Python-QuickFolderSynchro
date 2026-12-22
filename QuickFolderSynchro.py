@@ -74,6 +74,8 @@ def signal_handler(sig, frame):
     sig_name = signal.Signals(sig).name
     print(f"\nSignal {sig_name} ({sig}) received. Finishing current operation and saving logs...")
     stop_requested = True
+
+
 def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
     """Recursively synchronizes source_dir into target_dir."""
     if stop_requested:
@@ -82,7 +84,6 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
     if logger:
         logger.info(f"SYNCING: '{source_dir}' -> '{target_dir}'")
 
-    # Create target subdirectory if it does not exist (only allowed in recursive steps)
     if not os.path.exists(target_dir):
         if not is_root:
             print(f"Creating directory: {target_dir}")
@@ -92,7 +93,7 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
         else:
             raise AppError(f"The destination directory '{target_dir}' does not exist.", 4)
 
-    # 1. Traverse SOURCE to copy new/updated files and collect subdirectories
+    # 1. Traverse SOURCE to copy new/updated files & symlinks, and collect subdirectories
     subdirs_to_process = []
     valid_target_names = set()
     table = str.maketrans("[]", "--")
@@ -111,7 +112,6 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
             stats["src_total_items"] += 1
             src_path = os.path.join(source_dir, item)
 
-            # Sanitize square brackets for the target name safely without altering source
             target_name = item.translate(table)
             if item != target_name:
                 msg = f"Item '{item}' contains square brackets, mapped to '{target_name}' in target."
@@ -122,20 +122,32 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
             valid_target_names.add(target_name)
             dst_path = os.path.join(target_dir, target_name)
 
-            if os.path.isdir(src_path):
+            # Check symlink BEFORE isdir so symlinks to folders are NOT traversed
+            is_src_link = os.path.islink(src_path)
+
+            if os.path.isdir(src_path) and not is_src_link:
                 stats["src_dirs"] += 1
                 subdirs_to_process.append((src_path, dst_path))
             else:
                 stats["src_files"] += 1
-                src_size = os.path.getsize(src_path)
-                src_mtime = os.path.getmtime(src_path)
+                src_stat = os.lstat(src_path)
+                src_size = src_stat.st_size
+                src_mtime = src_stat.st_mtime
 
-                if os.path.exists(dst_path):
-                    dst_size = os.path.getsize(dst_path)
-                    dst_mtime = os.path.getmtime(dst_path)
+                # Use lexists() so broken symlinks in target are also detected
+                if os.path.lexists(dst_path):
+                    dst_stat = os.lstat(dst_path)
+                    dst_size = dst_stat.st_size
+                    dst_mtime = dst_stat.st_mtime
+                    is_dst_link = os.path.islink(dst_path)
 
-                    # Compare size and modification time (allowing tiny float precision differences)
-                    if src_size == dst_size and abs(src_mtime - dst_mtime) < 1e-4:
+                    # Compare type (symlink vs file), size, and modification time
+                    if (
+                        is_src_link == is_dst_link
+                        and src_size == dst_size
+                        and abs(src_mtime - dst_mtime) < 1e-4
+                        and (not is_src_link or os.readlink(src_path) == os.readlink(dst_path))
+                    ):
                         if logger:
                             logger.info(f"SKIPPED (identical): {src_path}")
                         stats["not_copied_existing"] += 1
@@ -143,13 +155,18 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
                         print(f"UPDATING: {src_path}")
                         if logger:
                             logger.info(f"COPIED (updated): {src_path} -> {dst_path}")
-                        shutil.copy2(src_path, dst_path)
+                        # Remove existing target first to cleanly replace file <-> symlink or read-only symlink
+                        if os.path.isdir(dst_path) and not is_dst_link:
+                            shutil.rmtree(dst_path)
+                        else:
+                            os.remove(dst_path)
+                        shutil.copy2(src_path, dst_path, follow_symlinks=False)
                         stats["copied_existing"] += 1
                 else:
                     print(f"COPYING NEW: {src_path}")
                     if logger:
                         logger.info(f"COPIED (new): {src_path} -> {dst_path}")
-                    shutil.copy2(src_path, dst_path)
+                    shutil.copy2(src_path, dst_path, follow_symlinks=False)
                     stats["copied_new"] += 1
 
         except AppError as e:
@@ -157,7 +174,7 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
         except Exception as e:
             handle_exception(e, logger, exit_app=False)
 
-    # 2. Traverse TARGET to remove files/directories that no longer exist in SOURCE
+    # 2. Traverse TARGET to remove files/symlinks/directories that no longer exist in SOURCE
     try:
         target_items = sorted(os.listdir(target_dir))
     except Exception as e:
@@ -171,7 +188,8 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
         try:
             stats["dst_total_items"] += 1
             dst_path = os.path.join(target_dir, item)
-            is_dir = os.path.isdir(dst_path)
+            # Treat symlinks (even to directories) as normal files so os.remove() deletes them
+            is_dir = os.path.isdir(dst_path) and not os.path.islink(dst_path)
 
             if is_dir:
                 stats["dst_dirs"] += 1
@@ -179,19 +197,19 @@ def sync_directories(source_dir, target_dir, stats, logger, is_root=True):
                 stats["dst_files"] += 1
 
             if item not in valid_target_names:
-                stats["dst_deleted_total"] += 1
                 if is_dir:
-                    stats["dst_deleted_dirs"] += 1
                     print(f"DELETING ORPHAN DIR: {dst_path}")
                     if logger:
                         logger.info(f"DELETED DIRECTORY: {dst_path}")
                     shutil.rmtree(dst_path)
+                    stats["dst_deleted_dirs"] += 1
                 else:
-                    stats["dst_deleted_files"] += 1
-                    print(f"DELETING ORPHAN FILE: {dst_path}")
+                    print(f"DELETING ORPHAN FILE/SYMLINK: {dst_path}")
                     if logger:
-                        logger.info(f"DELETED FILE: {dst_path}")
+                        logger.info(f"DELETED FILE/SYMLINK: {dst_path}")
                     os.remove(dst_path)
+                    stats["dst_deleted_files"] += 1
+                stats["dst_deleted_total"] += 1
 
         except AppError as e:
             handle_exception(e, logger, exit_app=True)
