@@ -121,6 +121,22 @@ Basic: In the basic version, each process creates its own instance of the LogWri
 Advanced: The class used is an advanced version that implements a singleton
 Problem: Although it is a singleton, it is at the process level, but in this case processes are launched recursively so a different singleton class is instantiated for each process
 
+The difference between the basic version and the advanced version lies in the architecture and performance of the logging system (event recording).
+While the first script uses Python’s standard `logging` module as an intermediary (synchronous), the second connects directly to an asynchronous C++ engine running in the background.
+
+### Comparison Table
+
+| Feature | Script 1 (Python logging Bridge) | Script 2 (Asynchronous C++ Singleton) |
+| :--- | :--- | :--- |
+| **Logger Architecture** | Uses Python's `logging.Handler` as an adapter to C++. | Directly calls a single instance (Singleton) in C++. |
+| **Execution (Synchronous vs. Asynchronous)** | **Synchronous:** Python formats and sends each line one by one, waiting for C++. | **Asynchronous:** Starts a worker thread in C++ (`start_worker()`) that writes to disk without blocking Python. |
+| **Output Files** | Explicitly creates `<script>.log` and `<script>Error.log` from Python. | File names and paths are managed internally by the C++ library. |
+| **Debugging Metadata** | Logs date, time, level, and message. | Inspects the call stack (`sys._getframe`) to send the exact file/function name and line number to C++. |
+| **Console Output (print)** | **Duplicates code:** performs a manual `print()` followed by `logger.info()`. | **Unified:** the `LOG_INFO(..., print_console=True)` method decides whether to print to the screen while saving to the log. |
+| **Shutdown and Cleanup** | Uses `logging.shutdown()` inside a `finally` block. | Registers `atexit.register(writer_instance.freeze)` to flush the C++ thread queue before closing the program. |
+| **Function Signatures** | Passes the `logger` object as a parameter in `sync_directories` and `handle_exception`. | Cleaner code by avoiding passing the `logger` variable through functions. |
+
+
 
 ======================================================================
 
@@ -241,13 +257,18 @@ Basic : En la version basica cada proceso crea su propia instancia de la clase L
 Advanced : La clase utilizada es una version avanzada que implementa un singleton
 Problema : Aunque es un singleton, lo es a nivel de proceso, pero en este caso se lanzan procesos de forma recursiva por lo que se instancia una clase singleton distinta para cada proceso
 
+La diferencia entre la versión básica y la version avanzada está en la arquitectura y el rendimiento del sistema de logs (registro de eventos).
+Mientras que el primer script usa el módulo estándar logging de Python como intermediario (síncrono), el segundo se conecta directamente a un motor de C++ asíncrono en segundo plano.
 
-Testing :
+### Tabla comparativa
 
-Una vez testeadas las 4 versiones he obtenido los siguientes datos :
+| Característica | Script 1 (Puente con logging de Python) | Script 2 (Singleton C++ Asíncrono) |
+| :--- | :--- | :--- |
+| **Arquitectura del Logger** | Usa `logging.Handler` de Python como adaptador hacia C++. | Llama directamente a una instancia única (Singleton) en C++. |
+| **Ejecución (Síncrono vs. Asíncrono)** | **Síncrono:** Python formatea y envía cada línea una por una, esperando a C++. | **Asíncrono:** Arranca un hilo trabajador en C++ (`start_worker()`) que escribe en disco sin frenar a Python. |
+| **Archivos de salida** | Crea explícitamente `<script>.log` y `<script>Error.log` desde Python. | Los nombres y rutas de los archivos los gestiona internamente la librería C++. |
+| **Metadatos de depuración** | Registra fecha, hora, nivel y mensaje. | Inspecciona la pila de llamadas (`sys._getframe`) para enviar el nombre del archivo/función y número de línea exacto a C++. |
+| **Salida por consola (print)** | **Duplica código:** hace un `print()` manual y luego un `logger.info()`. | **Unificado:** el método `LOG_INFO(..., print_console=True)` decide si imprime en pantalla a la vez que guarda en el log. |
+| **Cierre y limpieza** | Usa `logging.shutdown()` en un bloque `finally`. | Registra `atexit.register(writer_instance.freeze)` para vaciar la cola de hilos de C++ antes de cerrar el programa. |
+| **Firma de funciones** | Pasa el objeto `logger` como parámetro en `sync_directories` y `handle_exception`. | Código más limpio al no tener que arrastrar la variable `logger` por las funciones. |
 
-Respecto a la version sin C++ (python only) la version Basic mejora el rendimiento en un 4.75%, la version Advanced en un 6.03% y la version Advanced Plus en un 6.74%
-
-Respecto a la version Basic (C++) la version Advanced mejora el rendimiento en un 1,16%, la versión Advanced Plus 2.11%
-
-Respecto a la version Advanced (C++) la version Advanced Plus mejora el rendimiento en un 0.96%
