@@ -114,24 +114,12 @@ Every execution overwrites two log files named after the script/executable:
 1. **`QuickFolderSynchro.log`**: Records timestamps, synced paths, copied/skipped/deleted items, and a final statistical summary.
 2. **`QuickFolderSynchroError.log`**: Records permission errors, I/O failures, or application errors.
 
-The Basic, Advanced and Advanced Plus folders incorporate a C++ LogFileWriter class to store logs in a file
+The Basic and Advanced folders incorporate a C++ LogFileWriter class to store logs in a file
 
-Basic: The class used is a Basic version 
+Basic: In the basic version, each process creates its own instance of the LogWriter class.
 
-Advanced: The class used is an advanced version that implements a singleton, the class was developed to store games in Godot and has been adapted to this Python script
+Advanced: The class used is an advanced version that implements a singleton
 Problem: Although it is a singleton, it is at the process level, but in this case processes are launched recursively so a different singleton class is instantiated for each process
-
-Advanced plus: The class used in Advanced is adapted to generate a singleton between processes, establishing a memory region where the only singleton instance is stored and accessible by any process, this implies a level jump in the C++ class
-
-Testing:
-
-After testing all four versions, I obtained the following data:
-
-Compared to the version without C++ (Python only), the Basic version improves performance by 4.75%, the Advanced version by 6.03%, and the Advanced Plus version by 6.74%.
-
-Compared to the Basic (C++) version, the Advanced version improves performance by 1.16%, and the Advanced Plus version by 2.11%.
-
-Compared to the Advanced (C++) version, the Advanced Plus version improves performance by 0.96%.
 
 
 ======================================================================
@@ -248,12 +236,11 @@ En cada ejecución se sobreescriben dos archivos basados en el nombre del script
 2. **`QuickFolderSynchroError.log`**: Registra errores de permisos, fallos de lectura/escritura o excepciones de la aplicación.
 Las carpetas Basic, Advanced y Advanced Plus incorporan una clase C++ LogFileWriter para almacenar logs en fichero
 
-Basic : La clase utilizada es una version Basic 
+Basic : En la version basica cada proceso crea su propia instancia de la clase LogWriter
 
-Advanced : La clase utilizada es una version avanzada que implementa un singleton, la clase se desarrolló para almacenar los juegos en Godot y ha sido adaptada a este script de Python
+Advanced : La clase utilizada es una version avanzada que implementa un singleton
 Problema : Aunque es un singleton, lo es a nivel de proceso, pero en este caso se lanzan procesos de forma recursiva por lo que se instancia una clase singleton distinta para cada proceso
 
-Advanced Plus : Se adapta la clase utilizada en Advanced para generar un singleton entre procesos, estableciendo una región de memoria donde se almacena la única instancia singleton siendo accesible por cualquier proceso, esto implica un salto de nivel en la clase C++
 
 Testing :
 
