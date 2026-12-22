@@ -136,8 +136,10 @@ While the first script uses Python’s standard `logging` module as an intermedi
 | **Shutdown and Cleanup** | Uses `logging.shutdown()` inside a `finally` block. | Registers `atexit.register(writer_instance.freeze)` to flush the C++ thread queue before closing the program. |
 | **Function Signatures** | Passes the `logger` object as a parameter in `sync_directories` and `handle_exception`. | Cleaner code by avoiding passing the `logger` variable through functions. |
 
-The AdvancedPlus version ensures that the `LogFileWriter` class object acts as a singleton across all processes launched during the execution of this script, thereby making its execution more efficient.
 ---
+
+The AdvancedPlus version ensures that the `LogFileWriter` class object acts as a singleton across all processes launched during the execution of this script, thereby making its execution more efficient.
+
 
 
 
